@@ -23,12 +23,23 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      # Keep the same debug signing key between builds, so a new APK installs over the old one
-      # and the saved adapter and log survive the update.
+      # Sign every build with the same key, so a new APK installs over the old one and the log survives the update.
+      # The key is kept in the cache, which GitHub empties after a week without a build. A new key then means
+      # uninstalling once. Moving it to a repository secret would end that.
       - uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore-v1
+          path: signing/debug.keystore
+          key: signing-key-v1
+
+      - name: Make a signing key if there is none
+        run: |
+          echo "LBZ_KEYSTORE=$GITHUB_WORKSPACE/signing/debug.keystore" >> "$GITHUB_ENV"
+          if [ ! -f signing/debug.keystore ]; then
+            echo "::notice::New signing key: this build will not install over an older one."
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -dname "CN=LBZ Balance" -keyalg RSA -keysize 2048 -validity 10000
+          fi
 
       - name: Core tests (protocol, decoding, log)
         run: |
@@ -59,10 +70,14 @@ jobs:
           name: lbz-balance
           path: lbz-balance.apk
 
-  # The head unit may really be Android 7.1, so make sure the app installs, opens and stays open there.
+  # Android 10 is what Kye's head unit really runs, and 7.1 is the oldest the app allows.
   # An emulator has no Bluetooth: this cannot test the vLinker.
-  starts-on-android-7:
+  start-check:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [25, 29]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -73,17 +88,17 @@ jobs:
           name: lbz-balance
 
       - name: Install and open the app
-        run: .github/start-check.sh 25
+        run: .github/start-check.sh ${{ matrix.api }}
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: start-check
+          name: start-check-${{ matrix.api }}
           path: start-check/
 
   # Only main reaches the head unit's download link, whatever branch a run was started from.
   release:
-    needs: [build, starts-on-android-7]
+    needs: [build, start-check]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

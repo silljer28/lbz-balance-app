@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import ca.silljer.lbzbalance.core.ElmException
+import ca.silljer.lbzbalance.core.LinkException
 import ca.silljer.lbzbalance.core.Transport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -70,7 +71,7 @@ class BleTransport(private val context: Context, private val onEvent: (String) -
     }
 
     override suspend fun write(text: String) {
-        val l = link ?: throw ElmException("Not connected")
+        val l = link ?: throw LinkException("Not connected")
         l.write(text.toByteArray(Charsets.ISO_8859_1))
     }
 
@@ -97,9 +98,9 @@ class BleTransport(private val context: Context, private val onEvent: (String) -
 
         suspend fun open(device: BluetoothDevice) {
             gatt = device.connectGatt(context, false, this, BluetoothDevice.TRANSPORT_LE)
-                ?: throw ElmException("Android would not start a Bluetooth connection")
+                ?: throw LinkException("Android would not start a Bluetooth connection")
             withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ready.await() }
-                ?: throw ElmException("The adapter did not answer over Bluetooth. Is it plugged in, and is Car Scanner closed?")
+                ?: throw LinkException("The adapter did not answer over Bluetooth. Is it plugged in, and is Car Scanner closed?")
         }
 
         fun close() {
@@ -116,7 +117,7 @@ class BleTransport(private val context: Context, private val onEvent: (String) -
         }
 
         private fun fail(message: String) {
-            ready.completeExceptionally(ElmException(message))
+            ready.completeExceptionally(LinkException(message))
         }
 
         private fun nowUp() {
@@ -177,7 +178,7 @@ class BleTransport(private val context: Context, private val onEvent: (String) -
         suspend fun write(bytes: ByteArray) {
             val g = gatt
             val c = tx
-            if (!up || g == null || c == null) throw ElmException("Not connected")
+            if (!up || g == null || c == null) throw LinkException("Not connected")
             val type = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
                 BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             var i = 0
@@ -187,10 +188,10 @@ class BleTransport(private val context: Context, private val onEvent: (String) -
                 writeDone = done
                 val started = if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, type) == BluetoothStatusCodes.SUCCESS
                 else legacyWriteCharacteristic(g, c, chunk, type)
-                if (!started) throw ElmException("Android would not send to the adapter")
+                if (!started) throw LinkException("Android would not send to the adapter")
                 when (withTimeoutOrNull(3000) { done.await() }) {
-                    null -> throw ElmException("Sending to the adapter timed out")
-                    false -> throw ElmException("Sending to the adapter failed")
+                    null -> throw LinkException("Sending to the adapter timed out")
+                    false -> throw LinkException("Sending to the adapter failed")
                     true -> i += chunk.size
                 }
             }
@@ -234,9 +235,9 @@ class AdapterScanner(private val context: Context) {
     /** Everything with a name heard within [timeoutMs], or sooner if [enough] says a device will do. */
     suspend fun scan(timeoutMs: Long, enough: (Found) -> Boolean = { false }): List<Found> {
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = mgr.adapter ?: throw ElmException("This device has no Bluetooth")
-        if (!adapter.isEnabled) throw ElmException("Bluetooth is off. Turn it on and try again.")
-        val scanner = adapter.bluetoothLeScanner ?: throw ElmException("This device does not offer Bluetooth LE to apps")
+        val adapter = mgr.adapter ?: throw LinkException("This device has no Bluetooth")
+        if (!adapter.isEnabled) throw LinkException("Bluetooth is off. Turn it on and try again.")
+        val scanner = adapter.bluetoothLeScanner ?: throw LinkException("This device does not offer Bluetooth LE to apps")
 
         val found = LinkedHashMap<String, Found>()
         val done = CompletableDeferred<Unit>()
@@ -248,7 +249,7 @@ class AdapterScanner(private val context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                done.completeExceptionally(ElmException("Bluetooth scan failed (code $errorCode)"))
+                done.completeExceptionally(LinkException("Bluetooth scan failed (code $errorCode)"))
             }
         }
         scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb)

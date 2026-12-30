@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
+import ca.silljer.lbzbalance.core.BalanceLog
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -33,8 +34,13 @@ fun signed(x: Double): String = String.format(Locale.US, "%+.2f", x).replace('-'
  * with marks at 2 and 4, and a trend line of recent readings.
  */
 class EngineView(context: Context) : View(context) {
-    var values: DoubleArray? = null
-    var history: List<DoubleArray> = emptyList()
+    private var history: List<BalanceLog.Row> = emptyList()
+
+    /** Shows the last of [rows], with all of them as the trend. */
+    fun show(rows: List<BalanceLog.Row>) {
+        history = rows
+        invalidate()
+    }
 
     private val dp = resources.displayMetrics.density
     private val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Palette.PANEL }
@@ -79,7 +85,7 @@ class EngineView(context: Context) : View(context) {
     }
 
     private fun drawTile(canvas: Canvas, cyl: Int, x: Float, y: Float, tw: Float, th: Float) {
-        val v = values?.getOrNull(cyl - 1)
+        val v = history.lastOrNull()?.v?.getOrNull(cyl - 1)
         val c = if (v == null) Palette.INK else colorFor(v)
         val r = 12 * dp
         rect.set(x, y, x + tw, y + th)
@@ -123,13 +129,13 @@ class EngineView(context: Context) : View(context) {
             val midY = (top + bottom) / 2
             val half = (bottom - top) / 2
             canvas.drawLine(left, midY, right, midY, mid)
-            val pts = history.mapNotNull { it.getOrNull(cyl - 1) }
-            if (pts.size >= 2) {
+            if (history.size >= 2) {
                 path.reset()
-                pts.forEachIndexed { k, p ->
-                    val px = left + span * k / (pts.size - 1)
-                    val py = midY - (max(-7.0, min(7.0, p)) / 7.0).toFloat() * half
-                    if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                history.forEachIndexed { k, row ->
+                    val px = left + span * k / (history.size - 1)
+                    val py = midY - (max(-7.0, min(7.0, row.v[cyl - 1])) / 7.0).toFloat() * half
+                    // No line across a break in reading: nobody saw what happened in between.
+                    if (k == 0 || row.startsRun) path.moveTo(px, py) else path.lineTo(px, py)
                 }
                 canvas.drawPath(path, spark)
             }

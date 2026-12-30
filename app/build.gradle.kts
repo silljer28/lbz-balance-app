@@ -18,6 +18,11 @@ android {
         versionName = "1.0.$run"
     }
 
+    signingConfigs {
+        // The build workflow keeps one key and names it here. Without that, Android Studio's own debug key is used.
+        getByName("debug") { System.getenv("LBZ_KEYSTORE")?.let { storeFile = file(it) } }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

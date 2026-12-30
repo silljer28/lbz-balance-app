@@ -3,6 +3,8 @@ import ca.silljer.lbzbalance.core.Direction
 import ca.silljer.lbzbalance.core.ElmException
 import ca.silljer.lbzbalance.core.ElmLink
 import ca.silljer.lbzbalance.core.Lbz
+import ca.silljer.lbzbalance.core.LinkException
+import ca.silljer.lbzbalance.core.Reading
 import ca.silljer.lbzbalance.core.RunListener
 import ca.silljer.lbzbalance.core.TraceLog
 import ca.silljer.lbzbalance.core.Transport
@@ -46,7 +48,7 @@ class BusyAdapter(private val busMs: Long = 60) : Transport {
     fun leaveTyped(text: String) { line.append(text) }
 
     override suspend fun write(text: String) {
-        if (!connected) throw ElmException("Not connected")
+        if (!connected) throw LinkException("Not connected")
         chip.submit { text.forEach { receive(it) } }.get()
     }
 
@@ -78,7 +80,8 @@ class BusyAdapter(private val busMs: Long = 60) : Transport {
     private fun answer(cmd: String) = when {
         !keyOn || !raw -> "NO DATA\r"
         cmd == Lbz.SESSION -> "7E8 02 50 03 \r"
-        cmd == Lbz.READ_CMD -> "5E8 FE 7F 93 7F F7 \r5E8 FD 80 82 7F D1 \r5E8 FC 80 17 80 A0 \r5E8 FB 7F 7F 7F E8 \r"
+        cmd == Lbz.readCmd(Lbz.ENGINE) -> "5E8 FA 82 3F 0A A0 \r5E8 F9 0F 10 26 D7 \r5E8 F8 54 \r"
+        cmd == Lbz.READ_BALANCE -> "5E8 FE 7F 93 7F F7 \r5E8 FD 80 82 7F D1 \r5E8 FC 80 17 80 A0 \r5E8 FB 7F 7F 7F E8 \r"
         else -> "7E8 02 6C ${cmd.substring(4, 6)} \r"
     }
 
@@ -90,22 +93,23 @@ class BusyAdapter(private val busMs: Long = 60) : Transport {
 class Recorder(private val everyMs: Long = 100) : RunListener {
     @Volatile var readings = 0
     @Volatile var adapterReset: Boolean? = null
+    @Volatile var last: Reading? = null
     override fun interval() = everyMs
     override fun status(message: String, error: Boolean) {}
-    override fun reading(v: DoubleArray) { readings++ }
+    override fun reading(r: Reading) { readings++; last = r }
     override fun finished(adapterReset: Boolean) { this.adapterReset = adapterReset }
 }
 
 class EndingTest {
 
     @Test fun stopAtAnyMomentPutsTheAdapterBack() = runBlocking {
-        // Every 13 ms from the first command, through setup, the defines and several readings.
+        // Every 25 ms from the first command, through setup, the defines and several readings.
         val results = (0 until 60).map { k ->
             async(Dispatchers.Default) {
                 val adapter = BusyAdapter()
                 val seen = Recorder()
                 val job = launch { BalanceReader(ElmLink(adapter)).readUntilStopped(seen) }
-                delay(1 + 13L * k)
+                delay(1 + 25L * k)
                 job.cancelAndJoin()
                 delay(100) // anything the adapter was still going to do
                 Triple(k, adapter.atDefaults && adapter.interrupted == 0, seen)
@@ -124,6 +128,7 @@ class EndingTest {
         adapter.keyOn = false
         val e = run.await().exceptionOrNull()
         assertTrue(e is ElmException && e.message!!.contains("Stopped after 5") && e.message!!.contains("NO DATA"), "got: ${e?.message}")
+        assertTrue(e !is LinkException, "a key turned off is not a reason to reconnect")
         assertTrue(adapter.atDefaults && seen.adapterReset == true, "adapter is back to its defaults")
     }
 
@@ -133,6 +138,16 @@ class EndingTest {
         val e = runCatching { BalanceReader(ElmLink(adapter)).readUntilStopped(seen) }.exceptionOrNull()
         assertTrue(e is ElmException && e.message!!.contains("extended session: NO DATA"), "got: ${e?.message}")
         assertTrue(adapter.atDefaults && seen.adapterReset == true)
+    }
+
+    @Test fun givingUpOnASilentAdapterAsksForAReconnect() = runBlocking {
+        val adapter = BusyAdapter(busMs = 5)
+        val seen = Recorder(everyMs = 5)
+        val run = async(Dispatchers.Default) { runCatching { BalanceReader(ElmLink(adapter)).readUntilStopped(seen) } }
+        while (seen.readings == 0) delay(5)
+        adapter.connected = false
+        val e = run.await().exceptionOrNull()
+        assertTrue(e is LinkException, "got: $e")
     }
 
     @Test fun aLostLinkIsNotReportedAsPutBack() = runBlocking {
@@ -153,8 +168,8 @@ class EndingTest {
         reader.define()
         assertNotNull(reader.sample())
         adapter.powerDip()
-        assertNotNull(reader.sample(), "one reading is enough to recover")
-        Unit
+        val r = assertNotNull(reader.sample(), "one reading is enough to recover")
+        assertEquals("adapter set up again", r.event)
     }
 
     @Test fun setupCopesWithHalfACommandFromAnotherApp() = runBlocking {
@@ -172,7 +187,7 @@ class EndingTest {
         val first = trace.text()
         assertTrue(first.contains("-- start") && first.contains("TX ATCAF0\n") && first.contains("RX OK\\r"), first)
         assertTrue(first.trim().lines().all { Regex("^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} (TX|RX|--) .*").matches(it) }, first)
-        repeat(100) { reader.readOnce() }
+        repeat(100) { reader.sample() }
         trace.traffic(Direction.SENT, "last")
         assertTrue(trace.text().endsWith("TX last\n"), "the newest entry is kept")
         assertTrue(trace.text().length < 4_300, "rolls over instead of growing: ${trace.text().length}")

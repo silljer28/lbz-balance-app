@@ -5,10 +5,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -25,12 +27,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import ca.silljer.lbzbalance.core.BalanceLog
-import ca.silljer.lbzbalance.core.BalanceReader
-import ca.silljer.lbzbalance.core.ElmException
-import ca.silljer.lbzbalance.core.ElmLink
-import ca.silljer.lbzbalance.core.RunListener
-import ca.silljer.lbzbalance.core.TraceLog
+import ca.silljer.lbzbalance.core.Engine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,20 +36,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
+/** Shows what the [Recorder] holds and passes on taps. Reading carries on without it. */
 class MainActivity : Activity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val prefs by lazy { getSharedPreferences("lbz", Context.MODE_PRIVATE) }
+    private val recorder by lazy { (application as LbzApp).recorder }
 
-    private lateinit var log: BalanceLog
-    private lateinit var trace: TraceLog
     private lateinit var engine: EngineView
     private lateinit var status: TextView
+    private lateinit var engineInfo: TextView
     private lateinit var meta: TextView
     private lateinit var jumpsText: TextView
     private lateinit var logInfo: TextView
@@ -60,51 +57,43 @@ class MainActivity : Activity() {
     private lateinit var traffic: TextView
     private lateinit var connectBtn: Button
     private lateinit var stopBtn: Button
-    private lateinit var every: Spinner
 
-    /** The run from Connect until the adapter has been let go of again. */
-    private var session: Job? = null
+    /** A scan to choose an adapter. */
     private var search: Job? = null
-    private var lastT = 0L
-    private val rawBuf = StringBuilder()
     private var showTraffic = false
     private var afterPermission: ((Boolean) -> Unit)? = null
 
-    private val intervals = longArrayOf(3_000, 10_000, 60_000)
-    private val intervalLabels = arrayOf("Every 3 s", "Every 10 s", "Every 60 s")
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        log = BalanceLog(File(filesDir, "balance_log.csv"))
-        trace = TraceLog(File(filesDir, "trace.txt"))
         buildUi()
-        note(aboutThisDevice())
-        log.rows.lastOrNull()?.let { showReading(it.v, it.t) }
-        refreshJumps()
-        refreshLogInfo()
-        refreshAdapterInfo()
         // Fade the tiles when the last reading is old.
         scope.launch {
             while (isActive) {
-                val stale = lastT != 0L && System.currentTimeMillis() - lastT > maxOf(3 * interval(), 15_000L)
+                val last = recorder.log.rows.lastOrNull()?.t
+                val stale = last != null && System.currentTimeMillis() - last > maxOf(3 * recorder.intervalMs, 15_000L)
                 engine.alpha = if (stale) 0.45f else 1f
                 delay(2_000)
             }
         }
     }
 
-    /** Cancelling the session is enough: it still puts the adapter back and lets go of Bluetooth on its way out. */
+    override fun onStart() {
+        super.onStart()
+        recorder.onChange = ::render
+        recorder.onTrace = ::renderTrace
+        render()
+        renderTrace()
+    }
+
+    override fun onStop() {
+        recorder.onChange = null
+        recorder.onTrace = null
+        super.onStop()
+    }
+
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
-    }
-
-    /** The version numbers here come from Android itself. Head units can show a made up one on their settings screen. */
-    private fun aboutThisDevice(): String {
-        val app = packageManager.getPackageInfo(packageName, 0).versionName
-        val le = packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
-        return "LBZ Balance $app started. Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), " +
-            "${Build.MANUFACTURER} ${Build.MODEL}, build ${Build.DISPLAY}, Bluetooth LE ${if (le) "yes" else "no"}"
     }
 
     // ---------- screen ----------
@@ -122,10 +111,14 @@ class MainActivity : Activity() {
         text = s
         isAllCaps = false
         textSize = 16f
-        setTextColor(ink)
-        if (tint != null) backgroundTintList = ColorStateList.valueOf(tint)
+        setTextColor(whenOff(Palette.DIM, ink))
+        if (tint != null) backgroundTintList = whenOff(Palette.LINE, tint)
         minHeight = dp(48)
     }
+
+    /** A colour that changes when the button is switched off, so it does not look as if it would do something. */
+    private fun whenOff(off: Int, on: Int) =
+        ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()), intArrayOf(off, on))
 
     private fun buildUi() {
         window.statusBarColor = Palette.BG
@@ -137,14 +130,14 @@ class MainActivity : Activity() {
 
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         top.addView(text("LBZ balance rates", 22f, bold = true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        every = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, intervalLabels).also {
+        val every = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, Recorder.INTERVAL_LABELS).also {
                 it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
             }
-            setSelection(prefs.getInt("every", 0).coerceIn(0, intervals.size - 1))
+            setSelection(recorder.intervalChoice)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    prefs.edit().putInt("every", position).apply()
+                    recorder.intervalChoice = position
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -152,12 +145,12 @@ class MainActivity : Activity() {
         }
         top.addView(every)
         connectBtn = button("Connect", Palette.OK, 0xFF06121C.toInt()).apply { setOnClickListener { onConnectClicked() } }
-        stopBtn = button("Stop", Palette.BAD).apply { isEnabled = false; setOnClickListener { onStopClicked() } }
+        stopBtn = button("Stop", Palette.BAD).apply { setOnClickListener { recorder.stop() } }
         top.addView(connectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         top.addView(stopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         root.addView(top)
 
-        status = text("Truck idling in park, then tap Connect.", 15f, Palette.DIM)
+        status = text("", 15f, Palette.DIM)
         root.addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
         val metrics = resources.displayMetrics
@@ -167,6 +160,8 @@ class MainActivity : Activity() {
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         engine = EngineView(this)
         left.addView(engine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        engineInfo = text("", 15f)
+        left.addView(engineInfo)
         meta = text("No readings yet.", 13f, Palette.DIM)
         left.addView(meta)
         left.addView(text("Within 2 mm³ is normal, 2 to 4 is worth watching, beyond 4 is outside GM's spec. Positive means the ECM is adding fuel to that cylinder.", 12f, Palette.DIM))
@@ -181,6 +176,8 @@ class MainActivity : Activity() {
         side.addView(text("Log", 17f, bold = true))
         logInfo = text("Empty.", 14f, Palette.DIM)
         side.addView(logInfo)
+        // Android 10 and newer can hand saved files straight to another app.
+        if (Build.VERSION.SDK_INT >= 29) side.addView(button("Share log and trace").apply { setOnClickListener { share() } })
         val logRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         logRow.addView(button("Export CSV").apply { setOnClickListener { exportCsv() } })
         logRow.addView(button("Clear log").apply { setOnClickListener { confirmClear() } },
@@ -203,7 +200,7 @@ class MainActivity : Activity() {
                 showTraffic = !showTraffic
                 traffic.visibility = if (showTraffic) View.VISIBLE else View.GONE
                 text = if (showTraffic) "Hide adapter traffic" else "Show adapter traffic"
-                if (showTraffic) traffic.text = rawBuf
+                renderTrace()
             }
         })
         side.addView(traffic)
@@ -219,55 +216,54 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun setStatus(msg: String, error: Boolean = false) {
-        if (msg != status.text.toString()) note("Status: $msg")
-        status.text = msg
-        status.setTextColor(if (error) Palette.BAD else Palette.DIM)
-    }
-
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
-    private fun interval(): Long = intervals[every.selectedItemPosition.coerceIn(0, intervals.size - 1)]
+    private fun render() {
+        status.text = recorder.status
+        status.setTextColor(if (recorder.statusIsError) Palette.BAD else Palette.DIM)
+        connectBtn.isEnabled = !busy()
+        stopBtn.isEnabled = recorder.running && !recorder.stopping
+        if (recorder.running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        adapterInfo.text = recorder.adapterName ?: "None picked yet. Connect will look for it."
 
-    private fun showReading(v: DoubleArray, t: Long) {
-        engine.values = v
-        engine.history = log.rows.takeLast(60).map { it.v }
-        engine.invalidate()
-        lastT = t
-        meta.text = "Last reading " + log.stamp(t).substring(11) + ". Sum of all 8: " + signed(v.sum()) + " (should sit near zero)."
-    }
-
-    private fun refreshJumps() {
-        val list = log.jumps.takeLast(50).reversed()
-        jumpsText.text = if (list.isEmpty()) "None yet." else list.joinToString("\n") {
-            log.stamp(it.t).substring(5, 16) + "   Cyl " + it.cyl + "   " + signed(it.from) + " to " + signed(it.to)
+        val log = recorder.log
+        val rows = log.rows
+        engine.show(rows.takeLast(60))
+        val last = rows.lastOrNull()
+        engineInfo.text = describe(last?.reading?.engine)
+        meta.text = if (last == null) "No readings yet." else
+            "Last reading " + (if (recorder.running) log.stamp(last.t).substring(11) else log.stamp(last.t)) +
+                ". Sum of all 8: " + signed(last.v.sum()) + " (should sit near zero)."
+        logInfo.text = if (last == null) "Empty." else
+            "${rows.size} readings, " + log.stamp(rows.first().t) + " to " + log.stamp(last.t).substring(11) + "."
+        jumpsText.text = if (log.jumps.isEmpty()) "None yet." else log.jumps.takeLast(50).reversed().joinToString("\n") {
+            log.stamp(it.t).substring(5, 16) + "   Cyl " + it.cyl + "   " + signed(it.from) + " to " + signed(it.to) + "   " + apart(it.apartMs)
         }
     }
 
-    private fun refreshLogInfo() {
-        val r = log.rows
-        logInfo.text = if (r.isEmpty()) "Empty." else
-            "${r.size} readings, " + log.stamp(r.first().t) + " to " + log.stamp(r.last().t).substring(11) + "."
+    private fun renderTrace() {
+        if (showTraffic) traffic.text = recorder.recentTrace
     }
 
-    private fun refreshAdapterInfo() {
-        val name = prefs.getString("name", null)
-        adapterInfo.text = if (name == null) "None picked yet. Connect will look for it." else name
+    private fun describe(e: Engine?): String {
+        fun part(name: String, x: Double?, format: String) = if (x == null) null else name + " " + String.format(Locale.US, format, x)
+        if (e == null) return ""
+        return listOfNotNull(
+            part("Fuel", e.fuel, "%.2f mm\u00B3"),
+            part("Engine", e.rpm, "%.0f rpm"),
+            part("Rail", e.railPsi, "%,.0f psi"),
+            part("wanted", e.railWantedPsi, "%,.0f"),
+            part("Coolant", e.coolantC, "%.0f \u00B0C"),
+        ).joinToString("   ")
     }
 
-    /** Puts an app event in the trace. Safe to call from any thread. */
-    private fun note(text: String) = showTrace(trace.event(text))
-
-    private fun showTrace(line: String) = runOnUiThread {
-        rawBuf.append(line).append('\n')
-        if (rawBuf.length > 6000) rawBuf.delete(0, rawBuf.length - 4000)
-        if (showTraffic) traffic.text = rawBuf
-    }
+    /** How far apart the two readings behind a jump were. Minutes apart means it could have happened at any point between. */
+    private fun apart(ms: Long) = if (ms < 100_000) "${(ms + 500) / 1000} s apart" else "${(ms + 30_000) / 60_000} min apart"
 
     // ---------- connecting ----------
 
-    /** True until the last run or search has fully finished, including putting the adapter back after a Stop. */
-    private fun busy() = session?.isCompleted == false || search?.isCompleted == false
+    private fun busy() = recorder.running || search?.isCompleted == false
 
     private fun withPermissions(needed: List<String>, then: (Boolean) -> Unit) {
         val missing = needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -291,8 +287,8 @@ class MainActivity : Activity() {
         else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
         withPermissions(needed) { granted ->
             when {
-                !granted -> setStatus("Bluetooth permission was not given. Allow ${if (nearby) "Nearby devices" else "Location"} for LBZ Balance in Android settings.", true)
-                !nearby && !locationOn() -> setStatus("Turn on Location in Android settings. This Android version hides Bluetooth devices from apps while it is off.", true)
+                !granted -> recorder.setStatus("Bluetooth permission was not given. Allow ${if (nearby) "Nearby devices" else "Location"} for LBZ Balance in Android settings.", true)
+                !nearby && !locationOn() -> recorder.setStatus("Turn on Location in Android settings. This Android version hides Bluetooth devices from apps while it is off.", true)
                 else -> then()
             }
         }
@@ -307,148 +303,59 @@ class MainActivity : Activity() {
     private fun onConnectClicked() {
         if (busy()) return
         withBluetooth {
-            val name = prefs.getString("name", null)
-            if (name == null) chooseAdapter { startSession(it.name, it) } else startSession(name, null)
+            val name = recorder.adapterName
+            if (name == null) chooseAdapter { recorder.start(it.name, it) } else recorder.start(name, null)
         }
     }
 
     private fun chooseAdapter(then: (AdapterScanner.Found) -> Unit) {
         if (busy()) return
-        connectBtn.isEnabled = false
-        setStatus("Looking for Bluetooth adapters (6 seconds)...")
         search = scope.launch {
+            recorder.setStatus("Looking for Bluetooth adapters (6 seconds)...")
             val found = try {
                 AdapterScanner(applicationContext).scan(6_000)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                connectBtn.isEnabled = true
-                setStatus(e.message ?: "Bluetooth scan failed", true)
+                recorder.setStatus(e.message ?: "Bluetooth scan failed", true)
                 return@launch
             }
-            connectBtn.isEnabled = true
             val list = found.sortedByDescending { it.name.contains("vlink", true) || it.name.contains("v-link", true) }
             if (list.isEmpty()) {
-                setStatus("No Bluetooth adapters found. Is the vLinker plugged in, and Car Scanner closed?", true)
+                recorder.setStatus("No Bluetooth adapters found. Is the vLinker plugged in, and Car Scanner closed?", true)
                 return@launch
             }
-            setStatus("Pick your adapter.")
+            recorder.setStatus("Pick your adapter.")
             AlertDialog.Builder(this@MainActivity)
                 .setTitle("Pick your adapter")
                 .setItems(list.map { it.name + "   " + it.device.address }.toTypedArray()) { _, i ->
-                    prefs.edit().putString("name", list[i].name).apply()
-                    refreshAdapterInfo()
-                    setStatus("Saved " + list[i].name + ". Connect will use it from now on.")
+                    recorder.adapterName = list[i].name
+                    recorder.setStatus("Saved " + list[i].name + ". Connect will use it from now on.")
                     then(list[i])
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
-        }
-    }
-
-    /**
-     * The saved adapter, found by name with a fresh scan. The vLinker MC+ takes a new Bluetooth address each time
-     * it is powered up, so a saved address would stop working once it had been unplugged.
-     */
-    private suspend fun findAdapter(name: String): AdapterScanner.Found {
-        val found = AdapterScanner(applicationContext).scan(10_000) { it.name == name }
-        return found.firstOrNull { it.name == name }
-            ?: throw ElmException("Could not find $name. Is it plugged in, and is Car Scanner closed? To use a different adapter, tap Choose adapter.")
-    }
-
-    /** Finds the adapter unless it was [picked] just now, connects, and reads until something ends the run. */
-    private fun startSession(name: String, picked: AdapterScanner.Found?) {
-        if (busy()) return
-        connectBtn.isEnabled = false
-        stopBtn.isEnabled = true
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        session = scope.launch {
-            val transport = BleTransport(applicationContext) { note(it) }
-            var end = "Stopped."
-            var error = false
-            var putBack: Boolean? = null // null until there is something to put back
-            var dropped = false
-            val run = coroutineContext.job
-            transport.onDisconnected = {
-                runOnUiThread {
-                    dropped = true
-                    run.cancel()
-                }
-            }
-            try {
-                setStatus("Looking for $name...")
-                val adapter = picked ?: findAdapter(name)
-                setStatus("Connecting to $name...")
-                transport.connect(adapter.device)
-                putBack = false
-                val link = ElmLink(transport) { direction, text -> showTrace(trace.traffic(direction, text)) }
-                BalanceReader(link).readUntilStopped(object : RunListener {
-                    override fun interval() = this@MainActivity.interval()
-                    override fun status(message: String, error: Boolean) = setStatus(message, error)
-                    override fun reading(v: DoubleArray) = onReading(v)
-                    override fun finished(adapterReset: Boolean) { putBack = adapterReset }
-                })
-            } catch (e: CancellationException) {
-                if (dropped) {
-                    end = "Bluetooth link dropped. Tap Connect to reconnect."
-                    error = true
-                }
-                throw e
-            } catch (e: Exception) {
-                end = e.message ?: "Could not connect"
-                error = true
-            } finally {
-                transport.close()
-                onSessionEnded(end, error, putBack)
-            }
-        }
-    }
-
-    private fun onReading(v: DoubleArray) {
-        val now = System.currentTimeMillis()
-        val jumps = log.add(now, v)
-        showReading(v, now)
-        if (jumps.isNotEmpty()) refreshJumps()
-        refreshLogInfo()
-    }
-
-    /** The session does the tidying up itself: puts the adapter back to its defaults, then lets go of Bluetooth. */
-    private fun onStopClicked() {
-        stopBtn.isEnabled = false
-        setStatus("Stopping...")
-        session?.cancel()
-    }
-
-    private fun onSessionEnded(msg: String, error: Boolean, adapterReset: Boolean?) {
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        connectBtn.isEnabled = true
-        stopBtn.isEnabled = false
-        setStatus(
-            msg.trimEnd('.') + "." + when (adapterReset) {
-                null -> ""
-                true -> " The adapter is back to its defaults."
-                false -> " The adapter did not confirm its reset. Before using Car Scanner, tap Connect then Stop, or unplug the vLinker and plug it back in."
-            },
-            error || adapterReset == false,
-        )
+        }.also { it.invokeOnCompletion { runOnUiThread { if (!isDestroyed) render() } } }
     }
 
     // ---------- log ----------
 
     private fun exportCsv() {
-        if (log.rows.isEmpty()) {
-            toast("The log is empty.")
-            return
-        }
-        export("lbz_balance_" + fileStamp() + ".csv", "text/csv", log.csv())
+        if (recorder.log.rows.isEmpty()) toast("The log is empty.") else save(logFile())
     }
 
-    private fun exportTrace() = export("lbz_trace_" + fileStamp() + ".txt", "text/plain", trace.text())
+    private fun exportTrace() = save(traceFile())
 
-    private fun fileStamp() = log.stamp(System.currentTimeMillis()).replace("-", "").replace(":", "").replace(" ", "_")
+    private class Export(val name: String, val mime: String, val text: String)
 
-    /** Saves to the Download folder. Android 9 and older need permission for that. */
-    private fun export(name: String, mime: String, content: String) {
+    private fun logFile() = Export("lbz_balance_" + fileStamp() + ".csv", "text/csv", recorder.log.csv())
+
+    private fun traceFile() = Export("lbz_trace_" + fileStamp() + ".txt", "text/plain", recorder.trace.text())
+
+    private fun fileStamp() = recorder.log.stamp(System.currentTimeMillis()).replace("-", "").replace(":", "").replace(" ", "_")
+
+    /** Saves to the Download folder, then calls [then] with the files. Android 9 and older need permission for that. */
+    private fun save(vararg files: Export, then: ((List<Uri>) -> Unit)? = null) {
         val needed = if (Build.VERSION.SDK_INT >= 29) emptyList() else listOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         withPermissions(needed) { granted ->
             if (!granted) {
@@ -456,20 +363,29 @@ class MainActivity : Activity() {
                 return@withPermissions
             }
             scope.launch {
-                val result = try {
-                    withContext(Dispatchers.IO) { writeDownload(name, mime, content.toByteArray()) }
-                    "Saved to Download/$name"
+                try {
+                    val saved = withContext(Dispatchers.IO) { files.map { writeDownload(it.name, it.mime, it.text.toByteArray()) } }
+                    toast("Saved to Download: " + files.joinToString(" and ") { it.name })
+                    then?.invoke(saved)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    "Export failed: " + e.message
+                    toast("Export failed: " + e.message)
                 }
-                toast(result)
             }
         }
     }
 
-    private fun writeDownload(name: String, mime: String, bytes: ByteArray) {
+    /** Saves both files, then offers them to email, Drive or whatever else is installed. */
+    private fun share() = save(logFile(), traceFile()) { files ->
+        val send = Intent(Intent.ACTION_SEND_MULTIPLE)
+            .setType("text/*")
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(send, "Send the log and trace"))
+    }
+
+    private fun writeDownload(name: String, mime: String, bytes: ByteArray): Uri {
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -480,22 +396,21 @@ class MainActivity : Activity() {
                 ?: throw IllegalStateException("could not create the file")
             val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("could not open the file")
             out.use { it.write(bytes) }
+            return uri
         } else {
             @Suppress("DEPRECATION")
             val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             folder.mkdirs()
-            File(folder, name).writeBytes(bytes)
+            return Uri.fromFile(File(folder, name).apply { writeBytes(bytes) })
         }
     }
 
     private fun confirmClear() {
         AlertDialog.Builder(this)
             .setTitle("Clear the log?")
-            .setMessage("This deletes all " + log.rows.size + " readings and the jump list. Export first if you want to keep them.")
+            .setMessage("This deletes all " + recorder.log.rows.size + " readings and the jump list. Export first if you want to keep them.")
             .setPositiveButton("Clear") { _, _ ->
-                log.clear()
-                refreshJumps()
-                refreshLogInfo()
+                recorder.clearLog()
             }
             .setNegativeButton("Cancel", null)
             .show()
