@@ -11,8 +11,12 @@ https://github.com/silljer28/lbz-balance-app/releases/latest/download/lbz-balanc
 ## Use
 
 1. Truck idling in park. Close Car Scanner or any other app using the vLinker.
-2. Open LBZ Balance and tap Connect. The first time, allow Nearby devices and pick the vLinker; after that one tap connects.
-3. Stop puts the adapter back to its defaults, so other apps work normally.
+2. Open LBZ Balance and tap Connect. The first time, allow Nearby devices (Location on Android 11 and older, which also needs Location switched on) and pick vLinker MC-IOS; after that one tap finds it by name and connects.
+3. Stop puts the adapter back to its defaults, so other apps work normally. The status line says if the adapter did not confirm it.
+
+If something goes wrong, tap Export trace. It saves a timed record of everything sent and received to the Download folder.
+
+Needs Android 7.1 or newer and Bluetooth LE.
 
 Balance rates are only measured at idle. Within 2 mm³ is normal, beyond 4 is outside GM's spec. Positive means the ECM is adding fuel to that cylinder.
 
@@ -26,11 +30,11 @@ The E35A has no Mode 22, so the app uses GMLAN dynamic packets with the adapter'
 | Define packets | `062CFE162F1630`, `062CFD16311632`, `062CFC16331634`, `062CFB16351636` | `7E8 02 6C FE` and so on |
 | Read once | `06AA01FEFDFCFB` | four frames on `5E8`, e.g. `5E8 FD 80 82 7F D1` |
 
-PIDs 162F to 1636 are cylinders 1 to 8. Each value is `((A*256+B) - 32768) / 64` mm³. If a read comes back empty (the session lapsed), the app defines the packets again and retries once.
+PIDs 162F to 1636 are cylinders 1 to 8. Each value is `((A*256+B) - 32768) / 64` mm³. If a read comes back empty (the session lapsed), the app defines the packets again and retries once. If that fails too, it sets the adapter up from scratch first, in case the adapter itself reset.
 
 ## Code
 
-- `app/src/main/kotlin/ca/silljer/lbzbalance/core/`: protocol, adapter link and log, plain Kotlin with no Android code.
+- `app/src/main/kotlin/ca/silljer/lbzbalance/core/`: protocol, adapter link, log and trace, plain Kotlin with no Android code.
 - `coretest/`: tests for the core against a simulated adapter. Run with `gradle -p coretest test`.
 - `BleTransport.kt`: Bluetooth LE link. `EngineView.kt`: the cylinder tiles. `MainActivity.kt`: the screen.
-- Every push to `main` builds the APK with GitHub Actions and posts it as a release.
+- GitHub Actions tests and builds every branch, and starts the app on Android 7.1. Only `main` posts a release, which is what the head unit downloads.

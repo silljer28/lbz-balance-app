@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -26,17 +27,21 @@ import android.widget.TextView
 import android.widget.Toast
 import ca.silljer.lbzbalance.core.BalanceLog
 import ca.silljer.lbzbalance.core.BalanceReader
+import ca.silljer.lbzbalance.core.ElmException
 import ca.silljer.lbzbalance.core.ElmLink
+import ca.silljer.lbzbalance.core.RunListener
+import ca.silljer.lbzbalance.core.TraceLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : Activity() {
@@ -45,6 +50,7 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("lbz", Context.MODE_PRIVATE) }
 
     private lateinit var log: BalanceLog
+    private lateinit var trace: TraceLog
     private lateinit var engine: EngineView
     private lateinit var status: TextView
     private lateinit var meta: TextView
@@ -56,13 +62,13 @@ class MainActivity : Activity() {
     private lateinit var stopBtn: Button
     private lateinit var every: Spinner
 
-    private var ble: BleTransport? = null
-    private var reader: BalanceReader? = null
-    private var pollJob: Job? = null
+    /** The run from Connect until the adapter has been let go of again. */
+    private var session: Job? = null
+    private var search: Job? = null
     private var lastT = 0L
     private val rawBuf = StringBuilder()
     private var showTraffic = false
-    private var afterPermission: (() -> Unit)? = null
+    private var afterPermission: ((Boolean) -> Unit)? = null
 
     private val intervals = longArrayOf(3_000, 10_000, 60_000)
     private val intervalLabels = arrayOf("Every 3 s", "Every 10 s", "Every 60 s")
@@ -70,7 +76,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         log = BalanceLog(File(filesDir, "balance_log.csv"))
+        trace = TraceLog(File(filesDir, "trace.txt"))
         buildUi()
+        note(aboutThisDevice())
         log.rows.lastOrNull()?.let { showReading(it.v, it.t) }
         refreshJumps()
         refreshLogInfo()
@@ -85,10 +93,18 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Cancelling the session is enough: it still puts the adapter back and lets go of Bluetooth on its way out. */
     override fun onDestroy() {
         scope.cancel()
-        ble?.close()
         super.onDestroy()
+    }
+
+    /** The version numbers here come from Android itself. Head units can show a made up one on their settings screen. */
+    private fun aboutThisDevice(): String {
+        val app = packageManager.getPackageInfo(packageName, 0).versionName
+        val le = packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
+        return "LBZ Balance $app started. Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), " +
+            "${Build.MANUFACTURER} ${Build.MODEL}, build ${Build.DISPLAY}, Bluetooth LE ${if (le) "yes" else "no"}"
     }
 
     // ---------- screen ----------
@@ -175,12 +191,13 @@ class MainActivity : Activity() {
         adapterInfo = text("None picked yet.", 14f, Palette.DIM)
         side.addView(adapterInfo)
         side.addView(button("Choose adapter").apply {
-            setOnClickListener { if (pollJob?.isActive != true) withPermissions { chooseAdapter { } } }
+            setOnClickListener { if (!busy()) withBluetooth { chooseAdapter { } } }
         })
         side.addView(text("Close Car Scanner first: only one app can use the vLinker at a time.", 12f, Palette.DIM),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
 
         traffic = text("", 11f, Palette.DIM).apply { typeface = Typeface.MONOSPACE; visibility = View.GONE }
+        side.addView(button("Export trace").apply { setOnClickListener { exportTrace() } })
         side.addView(button("Show adapter traffic").apply {
             setOnClickListener {
                 showTraffic = !showTraffic
@@ -203,6 +220,7 @@ class MainActivity : Activity() {
     }
 
     private fun setStatus(msg: String, error: Boolean = false) {
+        if (msg != status.text.toString()) note("Status: $msg")
         status.text = msg
         status.setTextColor(if (error) Palette.BAD else Palette.DIM)
     }
@@ -234,24 +252,26 @@ class MainActivity : Activity() {
 
     private fun refreshAdapterInfo() {
         val name = prefs.getString("name", null)
-        val addr = prefs.getString("addr", null)
-        adapterInfo.text = if (addr == null) "None picked yet. Connect will look for it." else "$name ($addr)"
+        adapterInfo.text = if (name == null) "None picked yet. Connect will look for it." else name
     }
 
-    private fun addRaw(s: String) {
-        rawBuf.append(s.replace('\r', '\n'))
+    /** Puts an app event in the trace. Safe to call from any thread. */
+    private fun note(text: String) = showTrace(trace.event(text))
+
+    private fun showTrace(line: String) = runOnUiThread {
+        rawBuf.append(line).append('\n')
         if (rawBuf.length > 6000) rawBuf.delete(0, rawBuf.length - 4000)
         if (showTraffic) traffic.text = rawBuf
     }
 
     // ---------- connecting ----------
 
-    private fun withPermissions(then: () -> Unit) {
-        val needed = if (Build.VERSION.SDK_INT >= 31)
-            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    /** True until the last run or search has fully finished, including putting the adapter back after a Stop. */
+    private fun busy() = session?.isCompleted == false || search?.isCompleted == false
+
+    private fun withPermissions(needed: List<String>, then: (Boolean) -> Unit) {
         val missing = needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) then() else {
+        if (missing.isEmpty()) then(true) else {
             afterPermission = then
             requestPermissions(missing.toTypedArray(), 1)
         }
@@ -261,128 +281,156 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val next = afterPermission
         afterPermission = null
-        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) next?.invoke()
-        else setStatus("Bluetooth permission was not given. Allow Nearby devices for LBZ Balance in Android settings.", true)
+        next?.invoke(grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED })
+    }
+
+    /** Android 11 and older treat a Bluetooth scan as a way to find your location, so they ask for that instead. */
+    private fun withBluetooth(then: () -> Unit) {
+        val nearby = Build.VERSION.SDK_INT >= 31
+        val needed = if (nearby) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        withPermissions(needed) { granted ->
+            when {
+                !granted -> setStatus("Bluetooth permission was not given. Allow ${if (nearby) "Nearby devices" else "Location"} for LBZ Balance in Android settings.", true)
+                !nearby && !locationOn() -> setStatus("Turn on Location in Android settings. This Android version hides Bluetooth devices from apps while it is off.", true)
+                else -> then()
+            }
+        }
+    }
+
+    private fun locationOn(): Boolean {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        return if (Build.VERSION.SDK_INT >= 28) lm.isLocationEnabled
+        else lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
     }
 
     private fun onConnectClicked() {
-        if (pollJob?.isActive == true) return
-        withPermissions {
-            val addr = prefs.getString("addr", null)
-            if (addr == null) chooseAdapter { startSession(it) } else startSession(addr)
+        if (busy()) return
+        withBluetooth {
+            val name = prefs.getString("name", null)
+            if (name == null) chooseAdapter { startSession(it.name, it) } else startSession(name, null)
         }
     }
 
-    private fun chooseAdapter(then: (String) -> Unit) {
-        val found = ArrayList<AdapterScanner.Found>()
+    private fun chooseAdapter(then: (AdapterScanner.Found) -> Unit) {
+        if (busy()) return
+        connectBtn.isEnabled = false
         setStatus("Looking for Bluetooth adapters (6 seconds)...")
-        connectBtn.isEnabled = false
-        AdapterScanner(this).scan(6, { found.add(it) }) { err ->
-            connectBtn.isEnabled = true
-            val list = found.sortedByDescending { it.name.contains("vlink", true) || it.name.contains("v-link", true) }
-            if (err != null) {
-                setStatus(err, true)
-            } else if (list.isEmpty()) {
-                setStatus("No Bluetooth adapters found. Is the vLinker plugged in, and Car Scanner closed?", true)
-            } else {
-                setStatus("Pick your adapter.")
-                AlertDialog.Builder(this)
-                    .setTitle("Pick your adapter")
-                    .setItems(list.map { it.name + "   " + it.address }.toTypedArray()) { _, i ->
-                        prefs.edit().putString("addr", list[i].address).putString("name", list[i].name).apply()
-                        refreshAdapterInfo()
-                        setStatus("Saved " + list[i].name + ". Connect will use it from now on.")
-                        then(list[i].address)
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
-        }
-    }
-
-    private fun startSession(address: String) {
-        if (pollJob?.isActive == true) return
-        connectBtn.isEnabled = false
-        val transport = BleTransport(this)
-        ble = transport
-        transport.onDisconnected = {
-            runOnUiThread {
-                if (pollJob?.isActive == true) {
-                    pollJob?.cancel()
-                    afterStop("Bluetooth link dropped. Tap Connect to reconnect.", true)
-                }
-            }
-        }
-        pollJob = scope.launch {
-            try {
-                setStatus("Connecting to " + (prefs.getString("name", null) ?: "the adapter") + "...")
-                transport.connect(address)
-                val r = BalanceReader(ElmLink(transport) { s -> runOnUiThread { addRaw(s) } })
-                reader = r
-                setStatus("Setting up the adapter...")
-                r.setup()
-                setStatus("Defining the balance rate packets...")
-                r.define()
-                stopBtn.isEnabled = true
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                var fails = 0
-                while (isActive) {
-                    try {
-                        val v = r.sample()
-                        if (v != null) {
-                            val now = System.currentTimeMillis()
-                            val jumps = log.add(now, v)
-                            showReading(v, now)
-                            if (jumps.isNotEmpty()) refreshJumps()
-                            refreshLogInfo()
-                            fails = 0
-                            setStatus("Reading every " + interval() / 1000 + " s.")
-                        } else {
-                            fails++
-                            setStatus("No complete reading ($fails in a row). Is the engine running?", true)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        fails++
-                        setStatus((e.message ?: "Reading failed") + " ($fails in a row)", true)
-                    }
-                    if (fails >= 5) {
-                        transport.close()
-                        afterStop("Stopped after 5 failed readings. Tap Connect to try again.", true)
-                        return@launch
-                    }
-                    delay(interval())
-                }
+        search = scope.launch {
+            val found = try {
+                AdapterScanner(applicationContext).scan(6_000)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                transport.close()
-                afterStop(e.message ?: "Could not connect", true)
+                connectBtn.isEnabled = true
+                setStatus(e.message ?: "Bluetooth scan failed", true)
+                return@launch
             }
+            connectBtn.isEnabled = true
+            val list = found.sortedByDescending { it.name.contains("vlink", true) || it.name.contains("v-link", true) }
+            if (list.isEmpty()) {
+                setStatus("No Bluetooth adapters found. Is the vLinker plugged in, and Car Scanner closed?", true)
+                return@launch
+            }
+            setStatus("Pick your adapter.")
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Pick your adapter")
+                .setItems(list.map { it.name + "   " + it.device.address }.toTypedArray()) { _, i ->
+                    prefs.edit().putString("name", list[i].name).apply()
+                    refreshAdapterInfo()
+                    setStatus("Saved " + list[i].name + ". Connect will use it from now on.")
+                    then(list[i])
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 
-    /** Stop reading, put the adapter back to its defaults for other apps, and let go of Bluetooth. */
-    private fun onStopClicked() {
-        val job = pollJob ?: return
-        stopBtn.isEnabled = false
-        scope.launch {
-            job.cancelAndJoin()
+    /**
+     * The saved adapter, found by name with a fresh scan. The vLinker MC+ takes a new Bluetooth address each time
+     * it is powered up, so a saved address would stop working once it had been unplugged.
+     */
+    private suspend fun findAdapter(name: String): AdapterScanner.Found {
+        val found = AdapterScanner(applicationContext).scan(10_000) { it.name == name }
+        return found.firstOrNull { it.name == name }
+            ?: throw ElmException("Could not find $name. Is it plugged in, and is Car Scanner closed? To use a different adapter, tap Choose adapter.")
+    }
+
+    /** Finds the adapter unless it was [picked] just now, connects, and reads until something ends the run. */
+    private fun startSession(name: String, picked: AdapterScanner.Found?) {
+        if (busy()) return
+        connectBtn.isEnabled = false
+        stopBtn.isEnabled = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        session = scope.launch {
+            val transport = BleTransport(applicationContext) { note(it) }
+            var end = "Stopped."
+            var error = false
+            var putBack: Boolean? = null // null until there is something to put back
+            var dropped = false
+            val run = coroutineContext.job
+            transport.onDisconnected = {
+                runOnUiThread {
+                    dropped = true
+                    run.cancel()
+                }
+            }
             try {
-                reader?.restore()
-            } catch (_: Exception) {
+                setStatus("Looking for $name...")
+                val adapter = picked ?: findAdapter(name)
+                setStatus("Connecting to $name...")
+                transport.connect(adapter.device)
+                putBack = false
+                val link = ElmLink(transport) { direction, text -> showTrace(trace.traffic(direction, text)) }
+                BalanceReader(link).readUntilStopped(object : RunListener {
+                    override fun interval() = this@MainActivity.interval()
+                    override fun status(message: String, error: Boolean) = setStatus(message, error)
+                    override fun reading(v: DoubleArray) = onReading(v)
+                    override fun finished(adapterReset: Boolean) { putBack = adapterReset }
+                })
+            } catch (e: CancellationException) {
+                if (dropped) {
+                    end = "Bluetooth link dropped. Tap Connect to reconnect."
+                    error = true
+                }
+                throw e
+            } catch (e: Exception) {
+                end = e.message ?: "Could not connect"
+                error = true
+            } finally {
+                transport.close()
+                onSessionEnded(end, error, putBack)
             }
-            ble?.close()
-            afterStop("Stopped. The adapter is back to its defaults.", false)
         }
     }
 
-    private fun afterStop(msg: String, error: Boolean) {
+    private fun onReading(v: DoubleArray) {
+        val now = System.currentTimeMillis()
+        val jumps = log.add(now, v)
+        showReading(v, now)
+        if (jumps.isNotEmpty()) refreshJumps()
+        refreshLogInfo()
+    }
+
+    /** The session does the tidying up itself: puts the adapter back to its defaults, then lets go of Bluetooth. */
+    private fun onStopClicked() {
+        stopBtn.isEnabled = false
+        setStatus("Stopping...")
+        session?.cancel()
+    }
+
+    private fun onSessionEnded(msg: String, error: Boolean, adapterReset: Boolean?) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         connectBtn.isEnabled = true
         stopBtn.isEnabled = false
-        setStatus(msg, error)
+        setStatus(
+            msg.trimEnd('.') + "." + when (adapterReset) {
+                null -> ""
+                true -> " The adapter is back to its defaults."
+                false -> " The adapter did not confirm its reset. Before using Car Scanner, tap Connect then Stop, or unplug the vLinker and plug it back in."
+            },
+            error || adapterReset == false,
+        )
     }
 
     // ---------- log ----------
@@ -392,26 +440,51 @@ class MainActivity : Activity() {
             toast("The log is empty.")
             return
         }
-        val name = "lbz_balance_" + log.stamp(System.currentTimeMillis()).replace("-", "").replace(":", "").replace(" ", "_") + ".csv"
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("could not create the file")
-                val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("could not open the file")
-                out.use { it.write(log.csv().toByteArray()) }
-                toast("Saved to Download/$name")
-            } else {
-                val f = File(getExternalFilesDir(null) ?: filesDir, name)
-                f.writeText(log.csv())
-                toast("Saved to " + f.absolutePath)
+        export("lbz_balance_" + fileStamp() + ".csv", "text/csv", log.csv())
+    }
+
+    private fun exportTrace() = export("lbz_trace_" + fileStamp() + ".txt", "text/plain", trace.text())
+
+    private fun fileStamp() = log.stamp(System.currentTimeMillis()).replace("-", "").replace(":", "").replace(" ", "_")
+
+    /** Saves to the Download folder. Android 9 and older need permission for that. */
+    private fun export(name: String, mime: String, content: String) {
+        val needed = if (Build.VERSION.SDK_INT >= 29) emptyList() else listOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        withPermissions(needed) { granted ->
+            if (!granted) {
+                toast("Storage permission was not given, so nothing was saved.")
+                return@withPermissions
             }
-        } catch (e: Exception) {
-            toast("Export failed: " + e.message)
+            scope.launch {
+                val result = try {
+                    withContext(Dispatchers.IO) { writeDownload(name, mime, content.toByteArray()) }
+                    "Saved to Download/$name"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    "Export failed: " + e.message
+                }
+                toast(result)
+            }
+        }
+    }
+
+    private fun writeDownload(name: String, mime: String, bytes: ByteArray) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("could not create the file")
+            val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("could not open the file")
+            out.use { it.write(bytes) }
+        } else {
+            @Suppress("DEPRECATION")
+            val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            folder.mkdirs()
+            File(folder, name).writeBytes(bytes)
         }
     }
 

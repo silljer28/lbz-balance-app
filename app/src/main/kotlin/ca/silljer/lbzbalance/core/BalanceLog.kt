@@ -1,20 +1,23 @@
 package ca.silljer.lbzbalance.core
 
 import java.io.File
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 
 /**
  * Every reading, kept in memory and appended to a file so it survives the app closing.
  * File lines are "epochMillis,c1,...,c8". Export turns them into local time.
+ * Use it from one thread. Dates use SimpleDateFormat because java.time needs Android 8.
  */
-class BalanceLog(private val file: File?, private val zone: ZoneId = ZoneId.systemDefault()) {
+class BalanceLog(private val file: File?, zone: TimeZone = TimeZone.getDefault()) {
 
     class Row(val t: Long, val v: DoubleArray)
     data class Jump(val t: Long, val cyl: Int, val from: Double, val to: Double)
+
+    private val stampFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = zone }
 
     val rows = ArrayList<Row>()
     val jumps = ArrayList<Jump>()
@@ -56,7 +59,7 @@ class BalanceLog(private val file: File?, private val zone: ZoneId = ZoneId.syst
         return found
     }
 
-    fun stamp(t: Long): String = STAMP.format(Instant.ofEpochMilli(t).atZone(zone))
+    fun stamp(t: Long): String = stampFormat.format(Date(t))
 
     fun csv(): String {
         val sb = StringBuilder("time,cyl1,cyl2,cyl3,cyl4,cyl5,cyl6,cyl7,cyl8,sum\n")
@@ -75,9 +78,5 @@ class BalanceLog(private val file: File?, private val zone: ZoneId = ZoneId.syst
             file?.delete()
         } catch (_: Exception) {
         }
-    }
-
-    companion object {
-        private val STAMP: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
     }
 }

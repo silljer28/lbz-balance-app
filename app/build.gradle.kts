@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "ca.silljer.lbzbalance"
-        minSdk = 26
+        minSdk = 25 // many K2001N head units really run Android 7.1, whatever their settings screen says
         targetSdk = 34
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
@@ -21,6 +21,11 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkOnly += "NewApi" // calls that would crash on minSdk
+        abortOnError = true
     }
 }
 

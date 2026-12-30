@@ -7,7 +7,7 @@ import ca.silljer.lbzbalance.core.Transport
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.File
-import java.time.ZoneId
+import java.util.TimeZone
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.random.Random
@@ -112,13 +112,13 @@ class CoreTest {
         assertNotNull(Lbz.parseRead(real.map { it.replace(" ", "") }), "replies without spaces")
         assertNull(Lbz.parseRead(real.take(3)), "a missing packet is rejected")
         assertNull(Lbz.parseRead(listOf("5E8 FE", "5E8 FD", "5E8 FC", "5E8 FB")), "empty packets are rejected")
-        assertTrue((Lbz.SETUP + Lbz.SESSION + Lbz.READ_CMD + Lbz.PACKETS.map { Lbz.defineCmd(it) }).all { (it + "\r").length <= 20 })
+        assertTrue((Lbz.SETUP + Lbz.RESET + Lbz.SESSION + Lbz.READ_CMD + Lbz.PACKETS.map { Lbz.defineCmd(it) }).all { (it + "\r").length <= 20 })
     }
 
     @Test fun fullFlow() = runBlocking {
         val sim = SimAdapter(sessionMs = 250)
         val raw = StringBuilder()
-        val reader = BalanceReader(ElmLink(sim) { synchronized(raw) { raw.append(it) } })
+        val reader = BalanceReader(ElmLink(sim) { _, text -> synchronized(raw) { raw.append(text) } })
         reader.setup()
         assertTrue(!sim.caf && sim.cf == 0x5E8 && sim.cm == 0x5FF && !sim.echo, "setup state")
         reader.define()
@@ -132,7 +132,7 @@ class CoreTest {
         assertTrue(sim.sent.drop(before).contains("021003"), "reopened the session")
         sim.dropNext = true
         assertNotNull(reader.sample(), "recovers from a dropped packet")
-        reader.restore()
+        assertTrue(reader.restore(), "restore is confirmed")
         assertTrue(sim.caf && sim.cf == null, "restore puts the adapter back to defaults")
         assertTrue(raw.contains(">"), "raw traffic is passed on")
     }
@@ -154,7 +154,7 @@ class CoreTest {
         val sim = SimAdapter()
         val reader = BalanceReader(ElmLink(sim)); reader.setup(); reader.define()
         val f = File.createTempFile("lbz", ".log"); f.delete()
-        val zone = ZoneId.of("America/Edmonton")
+        val zone = TimeZone.getTimeZone("America/Edmonton")
         val log = BalanceLog(f, zone)
         val t = 1_798_600_000_000L
         assertTrue(log.add(t, reader.sample()!!).isEmpty())

@@ -14,11 +14,10 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import ca.silljer.lbzbalance.core.ElmException
 import ca.silljer.lbzbalance.core.Transport
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -33,66 +32,126 @@ private val KNOWN_SERVICES = listOf(
 
 private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+private const val CONNECT_TRIES = 3
+private const val CONNECT_TIMEOUT_MS = 15_000L
+private const val RETRY_PAUSE_MS = 700L
+
 /** Bluetooth LE link to the vLinker: finds its serial data channel and passes text both ways. */
 @SuppressLint("MissingPermission")
-class BleTransport(private val context: Context) : Transport {
+class BleTransport(private val context: Context, private val onEvent: (String) -> Unit) : Transport {
 
+    @Volatile
     override var onData: ((String) -> Unit)? = null
 
     /** Called on a Bluetooth thread if the link drops after it was up. */
+    @Volatile
     var onDisconnected: (() -> Unit)? = null
 
-    private var gatt: BluetoothGatt? = null
-    private var tx: BluetoothGattCharacteristic? = null
-    private var ready: CompletableDeferred<Unit>? = null
-    private var writeDone: CompletableDeferred<Boolean>? = null
-
     @Volatile
-    private var up = false
+    private var link: Link? = null
 
-    private val callback = object : BluetoothGattCallback() {
+    /** Android often refuses a first attempt (status 133) and accepts the next, so try a few times. */
+    suspend fun connect(device: BluetoothDevice) {
+        for (n in 1..CONNECT_TRIES) {
+            close()
+            val attempt = Link()
+            link = attempt
+            try {
+                attempt.open(device)
+                onEvent("Connected on try $n")
+                return
+            } catch (e: ElmException) {
+                close()
+                onEvent("Connect try $n of $CONNECT_TRIES failed: ${e.message}")
+                if (n == CONNECT_TRIES) throw e
+                delay(RETRY_PAUSE_MS)
+            }
+        }
+    }
+
+    override suspend fun write(text: String) {
+        val l = link ?: throw ElmException("Not connected")
+        l.write(text.toByteArray(Charsets.ISO_8859_1))
+    }
+
+    fun close() {
+        link?.close()
+        link = null
+    }
+
+    /** One connection attempt. Each has its own state, so a late callback from an old attempt cannot disturb a new one. */
+    private inner class Link : BluetoothGattCallback() {
+        private val ready = CompletableDeferred<Unit>()
+
+        @Volatile
+        private var gatt: BluetoothGatt? = null
+
+        @Volatile
+        private var tx: BluetoothGattCharacteristic? = null
+
+        @Volatile
+        private var writeDone: CompletableDeferred<Boolean>? = null
+
+        @Volatile
+        private var up = false
+
+        suspend fun open(device: BluetoothDevice) {
+            gatt = device.connectGatt(context, false, this, BluetoothDevice.TRANSPORT_LE)
+                ?: throw ElmException("Android would not start a Bluetooth connection")
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ready.await() }
+                ?: throw ElmException("The adapter did not answer over Bluetooth. Is it plugged in, and is Car Scanner closed?")
+        }
+
+        fun close() {
+            up = false
+            writeDone?.complete(false)
+            val g = gatt
+            gatt = null
+            try {
+                g?.disconnect()
+                g?.close()
+            } catch (_: Exception) {
+                // Bluetooth may have been switched off underneath us. There is nothing left to let go of.
+            }
+        }
+
+        private fun fail(message: String) {
+            ready.completeExceptionally(ElmException(message))
+        }
+
+        private fun nowUp() {
+            up = true
+            ready.complete(Unit)
+        }
+
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            onEvent("Bluetooth state $newState, status $status")
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                g.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                if (!g.discoverServices()) fail("Could not ask the adapter for its Bluetooth services")
+            } else {
                 val wasUp = up
-                up = false
-                ready?.completeExceptionally(ElmException("Bluetooth connection failed (status $status). Tap Connect to try again."))
-                writeDone?.complete(false)
-                try {
-                    g.close()
-                } catch (_: Exception) {
-                }
-                if (gatt === g) gatt = null
+                fail("Bluetooth connection failed (status $status)")
+                close()
                 if (wasUp) onDisconnected?.invoke()
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val pair = pickChannels(g)
-            if (pair == null) {
-                ready?.completeExceptionally(ElmException("Could not find the adapter's data channel"))
-                return
-            }
-            val (rx, w) = pair
+            if (status != BluetoothGatt.GATT_SUCCESS) return fail("Could not read the adapter's Bluetooth services (status $status)")
+            val (rx, w) = pickChannels(g) ?: return fail("Could not find the adapter's data channel")
+            onEvent("Data channel: service ${rx.service.uuid}, listening on ${rx.uuid}, writing to ${w.uuid} (properties ${w.properties})")
             tx = w
-            g.setCharacteristicNotification(rx, true)
-            val cccd = rx.getDescriptor(CCCD)
-            if (cccd == null) {
-                up = true
-                ready?.complete(Unit)
-                return
-            }
+            if (!g.setCharacteristicNotification(rx, true)) return fail("Could not listen to the adapter's data channel")
+            val cccd = rx.getDescriptor(CCCD) ?: return nowUp()
             val value = if ((rx.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0)
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
             val started = if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
             else legacyWriteDescriptor(g, cccd, value)
-            if (!started) ready?.completeExceptionally(ElmException("Could not turn on adapter notifications"))
+            if (!started) fail("Could not turn on adapter notifications")
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            up = true
-            ready?.complete(Unit)
+            if (status == BluetoothGatt.GATT_SUCCESS) nowUp() else fail("The adapter refused notifications (status $status)")
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
@@ -104,16 +163,38 @@ class BleTransport(private val context: Context) : Transport {
             deliver(value)
         }
 
-        // Android 12 and older (the head unit) call this one.
+        // Android 12 and older call this one.
         @Deprecated("Deprecated in Android 13")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if (Build.VERSION.SDK_INT < 33) characteristic.value?.let { deliver(it) }
         }
-    }
 
-    private fun deliver(bytes: ByteArray) {
-        onData?.invoke(String(bytes, Charsets.ISO_8859_1))
+        private fun deliver(bytes: ByteArray) {
+            if (up) onData?.invoke(String(bytes, Charsets.ISO_8859_1))
+        }
+
+        suspend fun write(bytes: ByteArray) {
+            val g = gatt
+            val c = tx
+            if (!up || g == null || c == null) throw ElmException("Not connected")
+            val type = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            var i = 0
+            while (i < bytes.size) {
+                val chunk = bytes.copyOfRange(i, minOf(bytes.size, i + 20))
+                val done = CompletableDeferred<Boolean>()
+                writeDone = done
+                val started = if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, type) == BluetoothStatusCodes.SUCCESS
+                else legacyWriteCharacteristic(g, c, chunk, type)
+                if (!started) throw ElmException("Android would not send to the adapter")
+                when (withTimeoutOrNull(3000) { done.await() }) {
+                    null -> throw ElmException("Sending to the adapter timed out")
+                    false -> throw ElmException("Sending to the adapter failed")
+                    true -> i += chunk.size
+                }
+            }
+        }
     }
 
     private fun pickChannels(g: BluetoothGatt): Pair<BluetoothGattCharacteristic, BluetoothGattCharacteristic>? {
@@ -131,61 +212,6 @@ class BleTransport(private val context: Context) : Transport {
         return null
     }
 
-    suspend fun connect(address: String) {
-        close()
-        val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = mgr.adapter ?: throw ElmException("This device has no Bluetooth")
-        if (!adapter.isEnabled) throw ElmException("Bluetooth is off. Turn it on and tap Connect.")
-        val device = adapter.getRemoteDevice(address)
-        val r = CompletableDeferred<Unit>()
-        ready = r
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-        val ok = try {
-            withTimeoutOrNull(15_000) { r.await(); true } ?: false
-        } catch (e: ElmException) {
-            close()
-            throw e
-        }
-        if (!ok) {
-            close()
-            throw ElmException("The adapter did not answer over Bluetooth. Is it plugged in, and is Car Scanner closed?")
-        }
-    }
-
-    override suspend fun write(text: String) {
-        val g = gatt ?: throw ElmException("Not connected")
-        val c = tx ?: throw ElmException("Not connected")
-        val bytes = text.toByteArray(Charsets.ISO_8859_1)
-        val type = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        var i = 0
-        while (i < bytes.size) {
-            val chunk = bytes.copyOfRange(i, minOf(bytes.size, i + 20))
-            val done = CompletableDeferred<Boolean>()
-            writeDone = done
-            val started = if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, chunk, type) == BluetoothStatusCodes.SUCCESS
-            else legacyWriteCharacteristic(g, c, chunk, type)
-            if (!started) throw ElmException("Bluetooth write failed")
-            if (withTimeoutOrNull(3000) { done.await() } != true) throw ElmException("Bluetooth write timed out")
-            i += 20
-        }
-    }
-
-    fun close() {
-        up = false
-        val g = gatt
-        gatt = null
-        tx = null
-        try {
-            g?.disconnect()
-        } catch (_: Exception) {
-        }
-        try {
-            g?.close()
-        } catch (_: Exception) {
-        }
-    }
-
     @Suppress("DEPRECATION")
     private fun legacyWriteDescriptor(g: BluetoothGatt, d: BluetoothGattDescriptor, value: ByteArray): Boolean {
         d.value = value
@@ -200,54 +226,41 @@ class BleTransport(private val context: Context) : Transport {
     }
 }
 
-/** Looks for nearby Bluetooth LE devices for a few seconds, for the one time pick of the adapter. */
+/** Looks for nearby Bluetooth LE devices. */
 @SuppressLint("MissingPermission")
 class AdapterScanner(private val context: Context) {
-    data class Found(val name: String, val address: String)
+    class Found(val name: String, val device: BluetoothDevice)
 
-    fun scan(seconds: Int, onFound: (Found) -> Unit, onDone: (String?) -> Unit) {
+    /** Everything with a name heard within [timeoutMs], or sooner if [enough] says a device will do. */
+    suspend fun scan(timeoutMs: Long, enough: (Found) -> Boolean = { false }): List<Found> {
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = mgr.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            onDone("Bluetooth is off. Turn it on and try again.")
-            return
-        }
-        val scanner = adapter.bluetoothLeScanner
-        if (scanner == null) {
-            onDone("Bluetooth scanning is not available")
-            return
-        }
-        var finished = false
-        val seen = HashSet<String>()
-        val cb = object : ScanCallback() {
+        val adapter = mgr.adapter ?: throw ElmException("This device has no Bluetooth")
+        if (!adapter.isEnabled) throw ElmException("Bluetooth is off. Turn it on and try again.")
+        val scanner = adapter.bluetoothLeScanner ?: throw ElmException("This device does not offer Bluetooth LE to apps")
+
+        val found = LinkedHashMap<String, Found>()
+        val done = CompletableDeferred<Unit>()
+        val cb = object : ScanCallback() { // called on the main thread
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.scanRecord?.deviceName
-                    ?: (try {
-                        result.device.name
-                    } catch (e: SecurityException) {
-                        null
-                    })
-                    ?: return
-                if (seen.add(result.device.address)) onFound(Found(name, result.device.address))
+                val name = result.scanRecord?.deviceName ?: result.device.name ?: return
+                val f = Found(name, result.device)
+                if (found.put(result.device.address, f) == null && enough(f)) done.complete(Unit)
             }
 
             override fun onScanFailed(errorCode: Int) {
-                if (!finished) {
-                    finished = true
-                    onDone("Bluetooth scan failed (code $errorCode)")
-                }
+                done.completeExceptionally(ElmException("Bluetooth scan failed (code $errorCode)"))
             }
         }
         scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb)
-        Handler(Looper.getMainLooper()).postDelayed({
+        try {
+            withTimeoutOrNull(timeoutMs) { done.await() }
+        } finally {
             try {
                 scanner.stopScan(cb)
             } catch (_: Exception) {
+                // Bluetooth was switched off during the scan, which stops it anyway.
             }
-            if (!finished) {
-                finished = true
-                onDone(null)
-            }
-        }, seconds * 1000L)
+        }
+        return found.values.toList()
     }
 }

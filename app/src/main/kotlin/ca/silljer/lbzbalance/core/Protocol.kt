@@ -24,14 +24,14 @@ object Lbz {
         Packet("FB", listOf("1635", "1636"), listOf(7, 8)),
     )
 
+    /** Back to the adapter's defaults: sent before setup, and again at the end so other apps (Car Scanner) work normally. */
+    const val RESET = "ATD"
+
     /** Formatting off and a filter that passes both 7E8 (replies) and 5E8 (packets). */
-    val SETUP = listOf("ATD", "ATE0", "ATL0", "ATS1", "ATH1", "ATSP6", "ATSH7E0", "ATCAF0", "ATCF5E8", "ATCM5FF")
+    val SETUP = listOf("ATE0", "ATL0", "ATS1", "ATH1", "ATSP6", "ATSH7E0", "ATCAF0", "ATCF5E8", "ATCM5FF")
 
     const val SESSION = "021003"
     val READ_CMD = "06AA01" + PACKETS.joinToString("") { it.id }
-
-    /** Puts the adapter back to its defaults so other apps (Car Scanner) work normally. */
-    const val RESTORE = "ATD"
 
     /** A change this big between two readings is listed as a jump. */
     const val JUMP_MM3 = 2.0
