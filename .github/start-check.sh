@@ -12,14 +12,26 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
 
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+# avdmanager and the emulator do not agree on a default folder, so name one.
+export ANDROID_AVD_HOME="$HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 image="system-images;android-$api;google_apis;x86"
 yes | sdkmanager --install "$image" emulator platform-tools > /dev/null || true
 echo no | avdmanager create avd --force --name head-unit --package "$image"
 emulator -avd head-unit -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -skin 1024x600 > "$out/emulator.log" 2>&1 &
-trap 'adb emu kill || true' EXIT
+emulator=$!
+trap 'kill $emulator 2> /dev/null || true' EXIT
 
-timeout 600 adb wait-for-device
-timeout 600 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+for _ in $(seq 100); do
+  [ "$(adb shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && break
+  kill -0 $emulator 2> /dev/null || break
+  sleep 3
+done
+if [ "$(adb shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" != 1 ]; then
+  echo "::error::The emulator did not start"
+  tail -40 "$out/emulator.log"
+  exit 1
+fi
 adb shell wm density 160
 adb shell input keyevent 82
 
