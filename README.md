@@ -1,1 +1,36 @@
-# lbz-balance-app
+# LBZ Balance
+
+Android app that reads injector balance rates live from a 2006 LBZ Duramax (E35A ECM) through a vLinker MC+ Bluetooth LE adapter, and logs them.
+
+## Install
+
+On the head unit, open this link in Chrome and install the file (allow installs from Chrome when Android asks):
+
+https://github.com/silljer28/lbz-balance-app/releases/latest/download/lbz-balance.apk
+
+## Use
+
+1. Truck idling in park. Close Car Scanner or any other app using the vLinker.
+2. Open LBZ Balance and tap Connect. The first time, allow Nearby devices and pick the vLinker; after that one tap connects.
+3. Stop puts the adapter back to its defaults, so other apps work normally.
+
+Balance rates are only measured at idle. Within 2 mm³ is normal, beyond 4 is outside GM's spec. Positive means the ECM is adding fuel to that cylinder.
+
+## How it reads them
+
+The E35A has no Mode 22, so the app uses GMLAN dynamic packets with the adapter's formatting off (ATCAF0) and a filter that passes 7E8 and 5E8:
+
+| Step | Command | Reply |
+|---|---|---|
+| Extended session | `021003` | `7E8 02 50 03` |
+| Define packets | `062CFE162F1630`, `062CFD16311632`, `062CFC16331634`, `062CFB16351636` | `7E8 02 6C FE` and so on |
+| Read once | `06AA01FEFDFCFB` | four frames on `5E8`, e.g. `5E8 FD 80 82 7F D1` |
+
+PIDs 162F to 1636 are cylinders 1 to 8. Each value is `((A*256+B) - 32768) / 64` mm³. If a read comes back empty (the session lapsed), the app defines the packets again and retries once.
+
+## Code
+
+- `app/src/main/kotlin/ca/silljer/lbzbalance/core/`: protocol, adapter link and log, plain Kotlin with no Android code.
+- `coretest/`: tests for the core against a simulated adapter. Run with `gradle -p coretest test`.
+- `BleTransport.kt`: Bluetooth LE link. `EngineView.kt`: the cylinder tiles. `MainActivity.kt`: the screen.
+- Every push to `main` builds the APK with GitHub Actions and posts it as a release.
