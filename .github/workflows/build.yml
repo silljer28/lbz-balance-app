@@ -2,11 +2,11 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -35,10 +35,10 @@ jobs:
           set -o pipefail
           gradle -p coretest test --console=plain 2>&1 | tee test.log
 
-      - name: Build APK
+      - name: Build APK and check it for calls Android 7.1 does not have
         run: |
           set -o pipefail
-          gradle :app:assembleDebug --console=plain 2>&1 | tee build.log
+          gradle :app:assembleDebug :app:lintDebug --console=plain 2>&1 | tee build.log
 
       # Turn compiler and test errors into annotations so they show on the run page.
       - name: Report errors
@@ -46,13 +46,52 @@ jobs:
         run: |
           for f in test.log build.log; do
             [ -f "$f" ] || continue
-            grep -E "^e: |error:|What went wrong|FAILED|AssertionError|Exception" -A2 "$f" | grep -v '^--$' | head -30 | while IFS= read -r l; do
+            grep -E "^e: |error:|Error:|What went wrong|FAILED|AssertionError|Exception" -A2 "$f" | grep -v '^--$' | head -30 | while IFS= read -r l; do
               echo "::error::$f: ${l:0:400}"
             done
           done
 
       - name: Name the APK
         run: cp app/build/outputs/apk/debug/app-debug.apk lbz-balance.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lbz-balance
+          path: lbz-balance.apk
+
+  # The head unit may really be Android 7.1, so make sure the app installs, opens and stays open there.
+  # An emulator has no Bluetooth: this cannot test the vLinker.
+  starts-on-android-7:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lbz-balance
+
+      - name: Install and open the app
+        run: .github/start-check.sh 25
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-check
+          path: start-check/
+
+  # Only main reaches the head unit's download link, whatever branch a run was started from.
+  release:
+    needs: [build, starts-on-android-7]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lbz-balance
 
       - uses: softprops/action-gh-release@v2
         with:
