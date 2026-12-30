@@ -90,7 +90,7 @@ adb shell input keyevent KEYCODE_HOME
 sleep 5
 adb shell am startservice -n $app/.ReadingService -a stop
 sleep 1
-adb shell am stopservice -n $app/.ReadingService
+adb shell am stopservice -n $app/.ReadingService || true # Android 10 reports a stopped service as a failure
 
 adb logcat -d > "$out/logcat.txt"
 if grep -A20 "FATAL EXCEPTION" "$out/logcat.txt"; then fail "the app crashed"; fi
